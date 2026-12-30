@@ -1,4 +1,3 @@
-
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.39;
 
@@ -6,7 +5,7 @@ import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
 
 /**
  * @title CattleTrace
- * @dev Livestock registration and movement tracking.
+ * @dev Livestock registration, movement and ownership tracking.
  */
 contract CattleTrace is AccessControl {
 
@@ -44,6 +43,12 @@ contract CattleTrace is AccessControl {
         Rejected
     }
 
+    enum TransferStatus {
+        Pending,
+        Approved,
+        Rejected
+    }
+
     // --------------------------------------------------
     // STRUCTS
     // --------------------------------------------------
@@ -74,21 +79,46 @@ contract CattleTrace is AccessControl {
         MovementStatus status;
     }
 
+    struct OwnershipTransfer {
+        uint256 id;
+        uint256 animalId;
+        address previousOwner;
+        address proposedNewOwner;
+        uint256 initiatedAt;
+        bool buyerAccepted;
+        uint256 acceptedAt;
+        address reviewedBy;
+        uint256 reviewedAt;
+        TransferStatus status;
+    }
+
+    struct OwnershipRecord {
+        uint256 transferId;
+        address previousOwner;
+        address newOwner;
+        uint256 transferredAt;
+    }
+
     // --------------------------------------------------
     // STATE VARIABLES
     // --------------------------------------------------
 
     uint256 private nextAnimalId = 1;
     uint256 private nextMovementId = 1;
+    uint256 private nextTransferId = 1;
 
     mapping(uint256 => Animal) private animals;
     mapping(bytes32 => bool) private registeredTags;
 
     mapping(uint256 => Movement) private movements;
-
     mapping(uint256 => uint256[]) private animalMovements;
-
     mapping(uint256 => bool) private hasPendingMovement;
+
+    mapping(uint256 => OwnershipTransfer) private ownershipTransfers;
+    mapping(uint256 => uint256[]) private animalTransfers;
+    mapping(uint256 => bool) private hasPendingTransfer;
+
+    mapping(uint256 => OwnershipRecord[]) private ownershipHistory;
 
     // --------------------------------------------------
     // EVENTS
@@ -96,6 +126,8 @@ contract CattleTrace is AccessControl {
 
     event OfficerAdded(address indexed officer);
     event OfficerRemoved(address indexed officer);
+
+    event OwnerRegistered(address indexed owner);
 
     event AnimalRegistered(
         uint256 indexed animalId,
@@ -132,6 +164,32 @@ contract CattleTrace is AccessControl {
         address indexed reviewedBy
     );
 
+    event OwnershipTransferInitiated(
+        uint256 indexed transferId,
+        uint256 indexed animalId,
+        address indexed previousOwner,
+        address proposedNewOwner
+    );
+
+    event OwnershipTransferAccepted(
+        uint256 indexed transferId,
+        uint256 indexed animalId,
+        address indexed buyer
+    );
+
+    event OwnershipTransferApproved(
+        uint256 indexed transferId,
+        uint256 indexed animalId,
+        address indexed newOwner,
+        address reviewedBy
+    );
+
+    event OwnershipTransferRejected(
+        uint256 indexed transferId,
+        uint256 indexed animalId,
+        address indexed reviewedBy
+    );
+
     // --------------------------------------------------
     // CUSTOM ERRORS
     // --------------------------------------------------
@@ -150,6 +208,18 @@ contract CattleTrace is AccessControl {
     error MovementNotPending();
 
     error PendingMovementPreventsDeactivation();
+    error PendingTransferPreventsDeactivation();
+
+    error AlreadyRegisteredAsOwner();
+    error BuyerCannotBeCurrentOwner();
+    error PendingTransferExists();
+    error TransferNotFound();
+    error TransferNotPending();
+    error NotProposedBuyer();
+    error BuyerNotRegistered();
+    error BuyerAlreadyAccepted();
+    error BuyerHasNotAccepted();
+    error PendingMovementPreventsTransfer();
 
     // --------------------------------------------------
     // CONSTRUCTOR
@@ -191,6 +261,22 @@ contract CattleTrace is AccessControl {
         _revokeRole(OFFICER_ROLE, officer);
 
         emit OfficerRemoved(officer);
+    }
+
+    // --------------------------------------------------
+    // OWNER REGISTRATION
+    // --------------------------------------------------
+
+    function registerAsOwner()
+        external
+    {
+        if (hasRole(OWNER_ROLE, msg.sender)) {
+            revert AlreadyRegisteredAsOwner();
+        }
+
+        _grantRole(OWNER_ROLE, msg.sender);
+
+        emit OwnerRegistered(msg.sender);
     }
 
     // --------------------------------------------------
@@ -246,6 +332,15 @@ contract CattleTrace is AccessControl {
 
         _grantRole(OWNER_ROLE, initialOwner);
 
+        ownershipHistory[animalId].push(
+            OwnershipRecord({
+                transferId: 0,
+                previousOwner: address(0),
+                newOwner: initialOwner,
+                transferredAt: block.timestamp
+            })
+        );
+
         emit AnimalRegistered(
             animalId,
             tagId,
@@ -294,6 +389,13 @@ contract CattleTrace is AccessControl {
             revert PendingMovementPreventsDeactivation();
         }
 
+        if (
+            newStatus == AnimalStatus.Inactive &&
+            hasPendingTransfer[animalId]
+        ) {
+            revert PendingTransferPreventsDeactivation();
+        }
+
         animals[animalId].status = newStatus;
 
         emit AnimalStatusUpdated(
@@ -340,6 +442,10 @@ contract CattleTrace is AccessControl {
 
         if (hasPendingMovement[animalId]) {
             revert PendingMovementExists();
+        }
+
+        if (hasPendingTransfer[animalId]) {
+            revert PendingTransferExists();
         }
 
         movementId = nextMovementId++;
@@ -473,5 +579,259 @@ contract CattleTrace is AccessControl {
         }
 
         return animalMovements[animalId];
+    }
+
+    // --------------------------------------------------
+    // OWNERSHIP TRANSFER INITIATION
+    // --------------------------------------------------
+
+    function initiateOwnershipTransfer(
+        uint256 animalId,
+        address proposedNewOwner
+    )
+        external
+        returns (uint256 transferId)
+    {
+        Animal storage animal = animals[animalId];
+
+        if (animal.id == 0) {
+            revert AnimalNotFound();
+        }
+
+        if (animal.currentOwner != msg.sender) {
+            revert NotAnimalOwner();
+        }
+
+        if (animal.status != AnimalStatus.Active) {
+            revert AnimalNotActive();
+        }
+
+        if (proposedNewOwner == address(0)) {
+            revert InvalidAddress();
+        }
+
+        if (proposedNewOwner == msg.sender) {
+            revert BuyerCannotBeCurrentOwner();
+        }
+
+        if (hasPendingMovement[animalId]) {
+            revert PendingMovementPreventsTransfer();
+        }
+
+        if (hasPendingTransfer[animalId]) {
+            revert PendingTransferExists();
+        }
+
+        transferId = nextTransferId++;
+
+        ownershipTransfers[transferId] = OwnershipTransfer({
+            id: transferId,
+            animalId: animalId,
+            previousOwner: msg.sender,
+            proposedNewOwner: proposedNewOwner,
+            initiatedAt: block.timestamp,
+            buyerAccepted: false,
+            acceptedAt: 0,
+            reviewedBy: address(0),
+            reviewedAt: 0,
+            status: TransferStatus.Pending
+        });
+
+        animalTransfers[animalId].push(transferId);
+
+        hasPendingTransfer[animalId] = true;
+
+        emit OwnershipTransferInitiated(
+            transferId,
+            animalId,
+            msg.sender,
+            proposedNewOwner
+        );
+    }
+
+    // --------------------------------------------------
+    // BUYER ACCEPTANCE
+    // --------------------------------------------------
+
+    function acceptOwnershipTransfer(
+        uint256 transferId
+    )
+        external
+    {
+        OwnershipTransfer storage transfer =
+            ownershipTransfers[transferId];
+
+        if (transfer.id == 0) {
+            revert TransferNotFound();
+        }
+
+        if (transfer.status != TransferStatus.Pending) {
+            revert TransferNotPending();
+        }
+
+        if (msg.sender != transfer.proposedNewOwner) {
+            revert NotProposedBuyer();
+        }
+
+        if (!hasRole(OWNER_ROLE, msg.sender)) {
+            revert BuyerNotRegistered();
+        }
+
+        if (transfer.buyerAccepted) {
+            revert BuyerAlreadyAccepted();
+        }
+
+        transfer.buyerAccepted = true;
+        transfer.acceptedAt = block.timestamp;
+
+        emit OwnershipTransferAccepted(
+            transferId,
+            transfer.animalId,
+            msg.sender
+        );
+    }
+
+    // --------------------------------------------------
+    // OWNERSHIP TRANSFER APPROVAL
+    // --------------------------------------------------
+
+    function approveOwnershipTransfer(
+        uint256 transferId
+    )
+        external
+        onlyRole(OFFICER_ROLE)
+    {
+        OwnershipTransfer storage transfer =
+            ownershipTransfers[transferId];
+
+        if (transfer.id == 0) {
+            revert TransferNotFound();
+        }
+
+        if (transfer.status != TransferStatus.Pending) {
+            revert TransferNotPending();
+        }
+
+        if (!transfer.buyerAccepted) {
+            revert BuyerHasNotAccepted();
+        }
+
+        Animal storage animal = animals[transfer.animalId];
+
+        if (animal.status != AnimalStatus.Active) {
+            revert AnimalNotActive();
+        }
+
+        if (animal.currentOwner != transfer.previousOwner) {
+            revert NotAnimalOwner();
+        }
+
+        if (hasPendingMovement[transfer.animalId]) {
+            revert PendingMovementPreventsTransfer();
+        }
+
+        animal.currentOwner = transfer.proposedNewOwner;
+
+        transfer.status = TransferStatus.Approved;
+        transfer.reviewedBy = msg.sender;
+        transfer.reviewedAt = block.timestamp;
+
+        hasPendingTransfer[transfer.animalId] = false;
+
+        ownershipHistory[transfer.animalId].push(
+            OwnershipRecord({
+                transferId: transferId,
+                previousOwner: transfer.previousOwner,
+                newOwner: transfer.proposedNewOwner,
+                transferredAt: block.timestamp
+            })
+        );
+
+        emit OwnershipTransferApproved(
+            transferId,
+            transfer.animalId,
+            transfer.proposedNewOwner,
+            msg.sender
+        );
+    }
+
+    // --------------------------------------------------
+    // OWNERSHIP TRANSFER REJECTION
+    // --------------------------------------------------
+
+    function rejectOwnershipTransfer(
+        uint256 transferId
+    )
+        external
+        onlyRole(OFFICER_ROLE)
+    {
+        OwnershipTransfer storage transfer =
+            ownershipTransfers[transferId];
+
+        if (transfer.id == 0) {
+            revert TransferNotFound();
+        }
+
+        if (transfer.status != TransferStatus.Pending) {
+            revert TransferNotPending();
+        }
+
+        transfer.status = TransferStatus.Rejected;
+        transfer.reviewedBy = msg.sender;
+        transfer.reviewedAt = block.timestamp;
+
+        hasPendingTransfer[transfer.animalId] = false;
+
+        emit OwnershipTransferRejected(
+            transferId,
+            transfer.animalId,
+            msg.sender
+        );
+    }
+
+    // --------------------------------------------------
+    // OWNERSHIP TRANSFER RETRIEVAL
+    // --------------------------------------------------
+
+    function getOwnershipTransfer(
+        uint256 transferId
+    )
+        external
+        view
+        returns (OwnershipTransfer memory)
+    {
+        if (ownershipTransfers[transferId].id == 0) {
+            revert TransferNotFound();
+        }
+
+        return ownershipTransfers[transferId];
+    }
+
+    function getOwnershipTransferHistory(
+        uint256 animalId
+    )
+        external
+        view
+        returns (uint256[] memory)
+    {
+        if (animals[animalId].id == 0) {
+            revert AnimalNotFound();
+        }
+
+        return animalTransfers[animalId];
+    }
+
+    function getOwnershipHistory(
+        uint256 animalId
+    )
+        external
+        view
+        returns (OwnershipRecord[] memory)
+    {
+        if (animals[animalId].id == 0) {
+            revert AnimalNotFound();
+        }
+
+        return ownershipHistory[animalId];
     }
 }
