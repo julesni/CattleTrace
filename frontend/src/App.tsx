@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
+import "./App.css";
+
+import MovementTracking from "./MovementTracking";
+import OwnershipTransfers from "./OwnershipTransfers";
+import ActivityHistory from "./ActivityHistory";
 
 import {
   LayoutDashboard,
@@ -39,7 +44,6 @@ import {
 } from "./lib/cattletrace";
 
 import type { Address } from "viem";
-import "./App.css";
 
 type Page =
   | "Dashboard"
@@ -78,6 +82,15 @@ const navigation = [
   { name: "Ownership Transfers" as Page, icon: ArrowLeftRight },
   { name: "Activity History" as Page, icon: History },
 ];
+const today = new Date();
+
+const TODAY_LABEL = today.toLocaleDateString();
+
+const TODAY_INPUT_VALUE = [
+  today.getFullYear(),
+  String(today.getMonth() + 1).padStart(2, "0"),
+  String(today.getDate()).padStart(2, "0"),
+].join("-");
 
 function shortAddress(address: string) {
   return `${address.slice(0, 6)}...${address.slice(-4)}`;
@@ -252,41 +265,38 @@ function App() {
   }
 
   async function handleRegisterAnimal(input: RegisterAnimalInput) {
-  setWalletError("");
-  setContractError("");
-  setSuccessMessage("");
+    setWalletError("");
+    setContractError("");
+    setSuccessMessage("");
 
-  setRegisteringAnimal(true);
+    setRegisteringAnimal(true);
 
-  try {
-    // Submit registration and wait for blockchain confirmation.
-    const hash = await registerAnimal(input);
+    try {
+      const hash = await registerAnimal(input);
 
-    // Registration is successful once the transaction is confirmed.
-    setSuccessMessage(
-      `Animal registration confirmed. Transaction: ${shortAddress(hash)}`,
-    );
+      setSuccessMessage(
+        `Animal registration confirmed. Transaction: ${shortAddress(hash)}`,
+      );
 
-    // Refresh the registry separately.
-    if (walletAddress) {
-      try {
-        await loadContractData(walletAddress);
-      } catch {
-        setContractError(
-          "Registration succeeded, but the animal registry could not refresh. Please refresh the registry.",
-        );
+      if (walletAddress) {
+        try {
+          await loadContractData(walletAddress);
+        } catch {
+          setContractError(
+            "Registration succeeded, but the animal registry could not refresh. Please refresh the registry.",
+          );
+        }
       }
+    } catch (error) {
+      setWalletError(
+        error instanceof Error
+          ? error.message
+          : "Animal registration failed.",
+      );
+    } finally {
+      setRegisteringAnimal(false);
     }
-  } catch (error) {
-    setWalletError(
-      error instanceof Error
-        ? error.message
-        : "Animal registration failed.",
-    );
-  } finally {
-    setRegisteringAnimal(false);
   }
-}
 
   // Detect account and network changes in MetaMask.
   useEffect(() => {
@@ -363,33 +373,36 @@ function App() {
 
     if (activePage === "Movement Tracking") {
       return (
-        <EmptyPage
-          title="Movement Tracking"
-          description="Monitor animal movements, submit movement requests and review officer decisions."
-          icon={<MapPin size={25} />}
+        <MovementTracking
+          animals={animals}
+          walletAddress={walletAddress}
+          role={role}
+          connected={Boolean(walletAddress) && networkName === "Sepolia"}
+          onRefreshAnimals={refreshData}
         />
       );
     }
 
     if (activePage === "Ownership Transfers") {
       return (
-        <EmptyPage
-          title="Ownership Transfers"
-          description="Initiate ownership transfers, accept buyer requests and manage officer approvals."
-          icon={<ArrowLeftRight size={25} />}
+        <OwnershipTransfers
+          animals={animals}
+          walletAddress={walletAddress}
+          role={role}
+          connected={Boolean(walletAddress) && networkName === "Sepolia"}
+          onRefreshAnimals={refreshData}
         />
       );
     }
 
-    if (activePage === "Activity History") {
-      return (
-        <EmptyPage
-          title="Activity History"
-          description="Explore the recorded history of animal registrations, movements and ownership changes."
-          icon={<History size={25} />}
-        />
-      );
-    }
+   if (activePage === "Activity History") {
+  return (
+    <ActivityHistory
+      walletAddress={walletAddress}
+      connected={Boolean(walletAddress) && networkName === "Sepolia"}
+    />
+  );
+}
 
     return (
       <Dashboard
@@ -648,7 +661,7 @@ function Dashboard({
 
         <div className="heading-date">
           <Clock size={16} />
-          {new Date().toLocaleDateString()}
+          {TODAY_LABEL}
         </div>
       </div>
 
@@ -887,7 +900,12 @@ function AnimalRegistry({
     event.preventDefault();
     setFormError("");
 
-    if (!tagId.trim() || !breed.trim() || !dateOfBirth || !recordedLocation.trim()) {
+    if (
+      !tagId.trim() ||
+      !breed.trim() ||
+      !dateOfBirth ||
+      !recordedLocation.trim()
+    ) {
       setFormError("Please complete all required fields.");
       return;
     }
@@ -903,24 +921,22 @@ function AnimalRegistry({
     }
 
     const today = new Date();
-const todayString = [
-  today.getFullYear(),
-  String(today.getMonth() + 1).padStart(2, "0"),
-  String(today.getDate()).padStart(2, "0"),
-].join("-");
+    const todayString = [
+      today.getFullYear(),
+      String(today.getMonth() + 1).padStart(2, "0"),
+      String(today.getDate()).padStart(2, "0"),
+    ].join("-");
 
-if (!dateOfBirth || dateOfBirth > todayString) {
-  setFormError("Enter a valid date of birth that is not in the future.");
-  return;
-}
+    if (!dateOfBirth || dateOfBirth > todayString) {
+      setFormError("Enter a valid date of birth that is not in the future.");
+      return;
+    }
 
     try {
       await onRegisterAnimal({
         tagId: tagId.trim(),
         breed: breed.trim(),
         sex,
-        //dateOfBirth: BigInt(Math.floor(birthDate.getTime() / 1000)),
-        //dateOfBirth: Math.floor(birthDate.getTime() / 1000).toString(),
         dateOfBirth,
         initialOwner: initialOwner.trim() as Address,
         recordedLocation: recordedLocation.trim(),
@@ -1052,7 +1068,7 @@ if (!dateOfBirth || dateOfBirth > todayString) {
                 type="date"
                 value={dateOfBirth}
                 onChange={(event) => setDateOfBirth(event.target.value)}
-                max={new Date().toISOString().split("T")[0]}
+                max={TODAY_INPUT_VALUE}
                 required
               />
             </FormField>
@@ -1363,41 +1379,4 @@ function QuickAction({
     </button>
   );
 }
-
-function EmptyPage({
-  title,
-  description,
-  icon,
-}: {
-  title: string;
-  description: string;
-  icon: ReactNode;
-}) {
-  return (
-    <>
-      <div className="page-heading">
-        <div>
-          <div className="eyebrow">LIVESTOCK MANAGEMENT</div>
-          <h1>{title}</h1>
-          <p>{description}</p>
-        </div>
-      </div>
-
-      <div className="coming-panel">
-        <div className="coming-icon">{icon}</div>
-        <h2>{title}</h2>
-
-        <p>
-          This section is being prepared for integration with the CattleTrace
-          smart contract.
-        </p>
-
-        <div className="coming-status">
-          <Clock size={15} /> Integration in progress
-        </div>
-      </div>
-    </>
-  );
-}
-
 export default App;
