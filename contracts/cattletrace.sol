@@ -1,3 +1,4 @@
+
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.39;
 
@@ -148,6 +149,8 @@ contract CattleTrace is AccessControl {
     error MovementNotFound();
     error MovementNotPending();
 
+    error PendingMovementPreventsDeactivation();
+
     // --------------------------------------------------
     // CONSTRUCTOR
     // --------------------------------------------------
@@ -282,6 +285,13 @@ contract CattleTrace is AccessControl {
     {
         if (animals[animalId].id == 0) {
             revert AnimalNotFound();
+        }
+
+        if (
+            newStatus == AnimalStatus.Inactive &&
+            hasPendingMovement[animalId]
+        ) {
+            revert PendingMovementPreventsDeactivation();
         }
 
         animals[animalId].status = newStatus;
