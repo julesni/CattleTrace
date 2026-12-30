@@ -5,16 +5,7 @@ import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
 
 /**
  * @title CattleTrace
- * @dev Livestock registration, movement and ownership tracking.
- *
- * This initial version implements:
- * - Administrator and officer access control
- * - Animal registration
- * - Animal record retrieval
- * - Animal status management
- *
- * Movement tracking and ownership transfers will be added
- * in subsequent development stages.
+ * @dev Livestock registration and movement tracking.
  */
 contract CattleTrace is AccessControl {
 
@@ -37,6 +28,21 @@ contract CattleTrace is AccessControl {
         Inactive
     }
 
+    enum MovementReason {
+        Grazing,
+        VeterinaryTreatment,
+        Breeding,
+        FarmRelocation,
+        Sale,
+        Other
+    }
+
+    enum MovementStatus {
+        Pending,
+        Approved,
+        Rejected
+    }
+
     // --------------------------------------------------
     // STRUCTS
     // --------------------------------------------------
@@ -53,16 +59,35 @@ contract CattleTrace is AccessControl {
         uint256 registeredAt;
     }
 
+    struct Movement {
+        uint256 id;
+        uint256 animalId;
+        string fromLocation;
+        string toLocation;
+        MovementReason reason;
+        bool ownershipTransferRequired;
+        address requestedBy;
+        uint256 requestedAt;
+        address reviewedBy;
+        uint256 reviewedAt;
+        MovementStatus status;
+    }
+
     // --------------------------------------------------
     // STATE VARIABLES
     // --------------------------------------------------
 
     uint256 private nextAnimalId = 1;
+    uint256 private nextMovementId = 1;
 
     mapping(uint256 => Animal) private animals;
-
-    // Hashed ear-tag IDs prevent duplicate registration.
     mapping(bytes32 => bool) private registeredTags;
+
+    mapping(uint256 => Movement) private movements;
+
+    mapping(uint256 => uint256[]) private animalMovements;
+
+    mapping(uint256 => bool) private hasPendingMovement;
 
     // --------------------------------------------------
     // EVENTS
@@ -84,6 +109,28 @@ contract CattleTrace is AccessControl {
         address indexed updatedBy
     );
 
+    event MovementRequested(
+        uint256 indexed movementId,
+        uint256 indexed animalId,
+        address indexed requestedBy,
+        string fromLocation,
+        string toLocation,
+        MovementReason reason,
+        bool ownershipTransferRequired
+    );
+
+    event MovementApproved(
+        uint256 indexed movementId,
+        uint256 indexed animalId,
+        address indexed reviewedBy
+    );
+
+    event MovementRejected(
+        uint256 indexed movementId,
+        uint256 indexed animalId,
+        address indexed reviewedBy
+    );
+
     // --------------------------------------------------
     // CUSTOM ERRORS
     // --------------------------------------------------
@@ -93,6 +140,13 @@ contract CattleTrace is AccessControl {
     error InvalidAnimalDetails();
     error AnimalAlreadyRegistered();
     error AnimalNotFound();
+
+    error AnimalNotActive();
+    error NotAnimalOwner();
+    error InvalidDestination();
+    error PendingMovementExists();
+    error MovementNotFound();
+    error MovementNotPending();
 
     // --------------------------------------------------
     // CONSTRUCTOR
@@ -237,5 +291,177 @@ contract CattleTrace is AccessControl {
             newStatus,
             msg.sender
         );
+    }
+
+    // --------------------------------------------------
+    // MOVEMENT REQUEST
+    // --------------------------------------------------
+
+    function requestMovement(
+        uint256 animalId,
+        string calldata destination,
+        MovementReason reason,
+        bool ownershipTransferRequired
+    )
+        external
+        returns (uint256 movementId)
+    {
+        Animal storage animal = animals[animalId];
+
+        if (animal.id == 0) {
+            revert AnimalNotFound();
+        }
+
+        if (animal.currentOwner != msg.sender) {
+            revert NotAnimalOwner();
+        }
+
+        if (animal.status != AnimalStatus.Active) {
+            revert AnimalNotActive();
+        }
+
+        if (
+            bytes(destination).length == 0 ||
+            keccak256(bytes(destination)) ==
+            keccak256(bytes(animal.recordedLocation))
+        ) {
+            revert InvalidDestination();
+        }
+
+        if (hasPendingMovement[animalId]) {
+            revert PendingMovementExists();
+        }
+
+        movementId = nextMovementId++;
+
+        movements[movementId] = Movement({
+            id: movementId,
+            animalId: animalId,
+            fromLocation: animal.recordedLocation,
+            toLocation: destination,
+            reason: reason,
+            ownershipTransferRequired: ownershipTransferRequired,
+            requestedBy: msg.sender,
+            requestedAt: block.timestamp,
+            reviewedBy: address(0),
+            reviewedAt: 0,
+            status: MovementStatus.Pending
+        });
+
+        animalMovements[animalId].push(movementId);
+
+        hasPendingMovement[animalId] = true;
+
+        emit MovementRequested(
+            movementId,
+            animalId,
+            msg.sender,
+            animal.recordedLocation,
+            destination,
+            reason,
+            ownershipTransferRequired
+        );
+    }
+
+    // --------------------------------------------------
+    // MOVEMENT APPROVAL
+    // --------------------------------------------------
+
+    function approveMovement(
+        uint256 movementId
+    )
+        external
+        onlyRole(OFFICER_ROLE)
+    {
+        Movement storage movement = movements[movementId];
+
+        if (movement.id == 0) {
+            revert MovementNotFound();
+        }
+
+        if (movement.status != MovementStatus.Pending) {
+            revert MovementNotPending();
+        }
+
+        Animal storage animal = animals[movement.animalId];
+
+        movement.status = MovementStatus.Approved;
+        movement.reviewedBy = msg.sender;
+        movement.reviewedAt = block.timestamp;
+
+        animal.recordedLocation = movement.toLocation;
+
+        hasPendingMovement[movement.animalId] = false;
+
+        emit MovementApproved(
+            movementId,
+            movement.animalId,
+            msg.sender
+        );
+    }
+
+    // --------------------------------------------------
+    // MOVEMENT REJECTION
+    // --------------------------------------------------
+
+    function rejectMovement(
+        uint256 movementId
+    )
+        external
+        onlyRole(OFFICER_ROLE)
+    {
+        Movement storage movement = movements[movementId];
+
+        if (movement.id == 0) {
+            revert MovementNotFound();
+        }
+
+        if (movement.status != MovementStatus.Pending) {
+            revert MovementNotPending();
+        }
+
+        movement.status = MovementStatus.Rejected;
+        movement.reviewedBy = msg.sender;
+        movement.reviewedAt = block.timestamp;
+
+        hasPendingMovement[movement.animalId] = false;
+
+        emit MovementRejected(
+            movementId,
+            movement.animalId,
+            msg.sender
+        );
+    }
+
+    // --------------------------------------------------
+    // MOVEMENT RETRIEVAL
+    // --------------------------------------------------
+
+    function getMovement(
+        uint256 movementId
+    )
+        external
+        view
+        returns (Movement memory)
+    {
+        if (movements[movementId].id == 0) {
+            revert MovementNotFound();
+        }
+
+        return movements[movementId];
+    }
+
+    function getMovementHistory(
+        uint256 animalId
+    )
+        external
+        view
+        returns (uint256[] memory)
+    {
+        if (animals[animalId].id == 0) {
+            revert AnimalNotFound();
+        }
+
+        return animalMovements[animalId];
     }
 }
